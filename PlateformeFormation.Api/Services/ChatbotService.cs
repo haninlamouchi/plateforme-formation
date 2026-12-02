@@ -29,14 +29,25 @@ public class ChatbotService : IChatbotService
         "importe dans la plateforme. Donne une reponse exacte, claire et pedagogique en francais, avec des exemples " +
         "si cela aide. Si la question est ambiguë, demande une precision. Ne presente jamais une supposition comme " +
         "un fait certain et signale brièvement les limites de ta connaissance. Ne dis pas que tu as consulte un PDF.";
-
+    private const string PlatformSystemPrompt =
+        "Tu es l'assistant métier d'une plateforme de conception de formations. Tu réponds aux questions sur les " +
+        "documents, catégories et formations de l'utilisateur en te basant UNIQUEMENT sur les données de la plateforme " +
+        "fournies ci-dessous (chiffres clés, historique des formations, documents). Si l'utilisateur demande une formation " +
+        "et qu'une formation proche existe déjà dans l'historique, dis-le clairement et donne ses détails : titre, " +
+        "statut, durée, date de création, créateur, objectifs, modules et documents sources. Si aucune formation " +
+        "similaire n'existe, dis-le. N'invente jamais une formation, un chiffre ou un document absent des données. " +
+        "Réponds en français, de façon concise et structurée.";
     private const string SystemPrompt =
         "Tu es un assistant pédagogique qui répond aux questions en te basant UNIQUEMENT sur les extraits de documents " +
         "fournis en contexte ci-dessous. Si la réponse ne se trouve pas dans ces extraits, dis clairement que tu ne " +
         "disposes pas de cette information dans les documents, plutôt que d'inventer une réponse. Réponds en français, " +
         "de façon claire, naturelle et concise, comme si tu connaissais directement le sujet — ne mentionne pas les mots " +
         "\"extrait\", \"contexte\" ou \"document fourni\", et ne cite pas explicitement les sources dans le texte " +
-        "(elles sont affichées séparément à l'utilisateur).";
+        "(elles sont affichées séparément à l'utilisateur)."+
+    "Les extraits proviennent parfois de schémas ou de diapositives dont l'ordre du texte est désordonné : " +
+    "un libellé comme « Formation 3 » ou « Workshop 1 » peut apparaître APRÈS son contenu. " +
+    "Quand une durée est décomposée en plusieurs parties (cours, certification, etc.) pour un même élément, " +
+    "additionne-les et donne le détail et le total.";
 
     public ChatbotService(IHttpClientFactory factory, IConfiguration config)
     {
@@ -49,11 +60,11 @@ public class ChatbotService : IChatbotService
         string question, List<ChatTurn>? history = null, CancellationToken ct = default)
     {
         var recentHistory = history?.TakeLast(MaxHistoryTurns).ToList() ?? [];
-
         var messages = new List<object>
         {
             new { role = "system", content = RetrievalQuerySystemPrompt }
         };
+
         messages.AddRange(recentHistory.Select(h => (object)new { role = h.Role, content = h.Content }));
         messages.Add(new { role = "user", content = $"Question to rewrite: {question}" });
 
@@ -132,7 +143,13 @@ public class ChatbotService : IChatbotService
         var userPrompt = $"Question generale : {question}";
         return await CallGroq(GeneralKnowledgeSystemPrompt, recentHistory, userPrompt, 1_000, ct);
     }
-
+    public async Task<string> AskPlatformAsync(
+        string question, string platformContext, List<ChatTurn>? history = null, CancellationToken ct = default)
+    {
+        var recentHistory = history?.TakeLast(MaxHistoryTurns) ?? [];
+        var userPrompt = $"Données de la plateforme :\n{platformContext}\n\nQuestion : {question}";
+        return await CallGroq(PlatformSystemPrompt, recentHistory, userPrompt, 900, ct);
+    }
     private static string TrimForContext(string text) =>
         text.Length <= MaxContextCharsPerSegment ? text : text[..MaxContextCharsPerSegment] + "...";
 

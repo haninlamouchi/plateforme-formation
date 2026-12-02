@@ -1,4 +1,5 @@
-﻿using DocumentFormat.OpenXml;
+﻿using System.Text.RegularExpressions;
+using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using PlateformeFormation.Api.Helpers;
 using PlateformeFormation.Api.Models;
@@ -14,37 +15,28 @@ namespace PlateformeFormation.Api.Services;
 // FormationExportService's PDF (the reference document: context, modalités, detailed modules,
 // évaluation grids, notes formateur, etc.). Internal-only content (quality box, grille d'évaluation,
 // notes formateur, activités pédagogiques detail, lacunes contexte, sources documentaires) stays
-// PDF-only. Every field the PPT does show is derived mechanically (truncation, sentence-splitting,
-// prefix-stripping — see "Mechanical text shortening" below) from the exact same validated JSON the
-// PDF reads, via the same ParseObject/ParseCards calls — never a second LLM call at export time, and
-// never a duration/schedule recomputed differently than the PDF's.
+// PDF-only. Every field the PPT does show is derived mechanically (sentence-splitting, prefix-stripping,
+// boundary-aware shortening — see "Mechanical text shortening" below) from the exact same validated
+// JSON the PDF reads, via the same ParseObject/ParseCards calls — never a second LLM call at export
+// time, and never a duration/schedule recomputed differently than the PDF's.
 //
-// Visual language — "Cahier & Tableau" (school notebook & chalkboard), replacing an earlier generic
-// SaaS-deck look (full-bleed color gradients, rounded-corner shadow cards, uniform pill badges, empty
-// decorative circles): flat chalkboard fields (title/module/closing slides) instead of gradients,
-// notebook-paper content slides with a red margin rule instead of a colored header band, a real
-// table-of-contents layout for the module list instead of chart-shaped timeline components, fiches
-// bristol (staggered index cards) instead of the rounded-shadow-card kit for Bénéfices, and module
-// color-coding drawn from real French school-subject binder colors (SubjectPalette/SubjectColor)
-// rather than an arbitrary categorical palette. Every slide carries a footer (slide number + formation
-// title) from one shared template (AddFooter) rather than being styled per-slide.
+// Visual language — "Cahier & Tableau" (school notebook & chalkboard): flat chalkboard fields
+// (title/module/closing slides) instead of gradients, notebook-paper content slides with a red margin
+// rule instead of a colored header band, a real table-of-contents layout for the module list, fiches
+// bristol (staggered index cards) for Bénéfices, and module color-coding drawn from real French
+// school-subject binder colors (SubjectPalette/SubjectColor). Every slide carries a footer (slide
+// number + formation title) from one shared template (AddFooter).
 //
-// Type scale: TitlePt (38, within the spec's 36-40pt slide-title range) and BodyPt/BodyMinPt (24/20,
-// close to the spec's 24pt body-text minimum) are enforced by shortening content to fit rather than
+// Type scale: TitlePt (38) and BodyPt/BodyMinPt (24/20) are enforced by paginating content rather than
 // ever shrinking font size below them. Georgia (FontDisplay) carries titles/numerals; Segoe UI (Font)
-// carries body copy — a deliberate two-role pairing, not one system font used for everything.
+// carries body copy.
 //
-// Layout correctness: OpenXml gives no text-measurement API (unlike PdfSharpCore's MeasureString, which
-// FormationExportService relies on for its WrapText/EnsureSpace flow) — a text box's real height at
-// render time depends on how PowerPoint wraps it, which this code cannot query. Every multi-line or
-// free-text block is therefore explicitly measured with EstimateLineCount/MeasureTextHeight below
-// *before* being placed, and every free-text field is Truncate()'d to a sane cap (sized from the box's
-// real measured width via MaxCharsForBox, not a guessed constant, and always breaking at the last word
-// boundary) — this is what prevents long AI-generated sentences from silently overflowing their box,
-// colliding with whatever comes next, or getting cut mid-word. Sections whose slide count scales with
-// formation size (Objectifs pédagogiques, the module list, module slides) paginate for the same
-// reason; sections that are always a handful of items (Contexte, Bénéfices, Test de positionnement,
-// Ressources et pratique) are capped instead, since they never need more than one slide.
+// Layout correctness: OpenXml gives no text-measurement API — a text box's real height at render time
+// depends on how PowerPoint wraps it, which this code cannot query. Every multi-line or free-text block
+// is therefore explicitly measured with EstimateLineCount/MeasureTextHeight *before* being placed.
+// Content that does not fit is moved to a continuation slide (module contenu, list slides) instead of
+// being truncated; ShortenAtBoundary is only a last-resort safety cap, and it prefers ending on a
+// sentence/clause boundary over a mid-sentence "…".
 public class FormationPptxExportService : IFormationPptxExportService
 {
     // 16:9 widescreen, in EMU (914400 EMU = 1 inch; 12700 EMU = 1 point).
@@ -56,9 +48,7 @@ public class FormationPptxExportService : IFormationPptxExportService
     private const string CardBg = "FFFFFF";
     private const string Font = "Segoe UI";
 
-    // Projection-legible type scale (spec: 36-40pt slide titles, 24pt minimum body). FitFontSize's
-    // minSize floors always sit within this scale — content is truncated/shortened to fit at these
-    // sizes rather than the font ever shrinking below them.
+    // Projection-legible type scale (spec: 36-40pt slide titles, 24pt minimum body).
     private const int TitlePt = 38;
     private const int BodyPt = 24;
     private const int BodyMinPt = 20;
@@ -116,19 +106,23 @@ public class FormationPptxExportService : IFormationPptxExportService
             var objectifsSlides = BuildObjectifsPedagogiquesSlidesV2(modules);
             if (objectifsSlides.Count > 0) sections.Add(("Objectifs pédagogiques", objectifsSlides, false));
 
-            var benefices = BuildBeneficesSlideV2(objectifs.BeneficesEntreprise);
-            if (benefices is not null) sections.Add(("Bénéfices pour l'entreprise", [benefices], false));
+            // "Bénéfices pour l'entreprise" or "…pour l'établissement", depending on the public cible.
+            var beneficesHeading = BeneficesHeading(objectifs.PublicCible);
+            var benefices = BuildBeneficesSlideV2(objectifs.BeneficesEntreprise, beneficesHeading);
+            if (benefices is not null) sections.Add((beneficesHeading, [benefices], false));
 
             // "Vue d'ensemble" (a real table-of-contents-style module list) is the only planning slide
-            // the spec asks for — the day-by-day Jour 1/Jour 2/... breakdown the previous deck also
-            // generated is exactly the kind of operational detail the brief says to leave in the PDF
-            // only.
+            // the spec asks for — the day-by-day Jour 1/Jour 2/... breakdown is operational detail
+            // left to the PDF only.
             var vueEnsembleSlides = BuildVueDEnsembleSlidesV2(modules);
             if (vueEnsembleSlides.Count > 0) sections.Add(("Vue d'ensemble du programme", vueEnsembleSlides, false));
 
+            // A module may span several slides (a "suite" slide when its contenu doesn't fit on one),
+            // hence SelectMany; the Sommaire and footer numbering below are computed from the real
+            // slide counts, so they stay correct.
             if (modules.Count > 0)
                 sections.Add((modules.Count == 1 ? "Module pédagogique" : $"Modules pédagogiques ({modules.Count})",
-                    modules.Select(BuildModuleSlideV2).ToList(), true));
+                    modules.SelectMany(BuildModuleSlidesV2).ToList(), true));
 
             var testPositionnementSlides = BuildTestPositionnementSlidesV2(objectifs.TestPositionnement, objectifs.ModuleBonus, modules);
             if (testPositionnementSlides.Count > 0) sections.Add(("Test de positionnement et différenciation", testPositionnementSlides, false));
@@ -145,11 +139,9 @@ public class FormationPptxExportService : IFormationPptxExportService
             };
 
             // Slide numbers below account for the Sommaire's own page count (it paginates just like
-            // every other list slide once there are enough sections — a formation with Contexte,
-            // Objectifs, Bénéfices, Vue d'ensemble, Modules, Test de positionnement, Évaluation and
-            // Ressources all present reaches 8 rows, more than one page holds) — computed from
-            // `sections` directly rather than guessed, so it never drifts out of sync with the real
-            // slide order built right after it.
+            // every other list slide once there are enough sections) — computed from `sections`
+            // directly rather than guessed, so it never drifts out of sync with the real slide order
+            // built right after it.
             const int sommaireRowsPerPage = 5;
             var sommairePageCount = sections.Count > 0 ? (int)Math.Ceiling(sections.Count / (double)sommaireRowsPerPage) : 0;
             var slideNo = 2 + sommairePageCount;
@@ -193,8 +185,7 @@ public class FormationPptxExportService : IFormationPptxExportService
 
     // `bold` widens the assumed average glyph — measuring bold text with the regular-weight factor is
     // exactly what let a label estimated at "2 lines" still render as 3 in real PowerPoint (bold Segoe
-    // UI glyphs are meaningfully wider), which is what caused the évaluation slide's label/bar overlap
-    // to appear on some items and not others: only the ones close to the wrap boundary tipped over.
+    // UI glyphs are meaningfully wider).
     private static int EstimateLineCount(string text, int sizePt, long widthEmu, bool bold = false)
     {
         if (string.IsNullOrWhiteSpace(text)) return 1;
@@ -211,16 +202,9 @@ public class FormationPptxExportService : IFormationPptxExportService
         lines.Sum(l => MeasureTextHeight(l.Text, l.SizePt, widthEmu) + gapEmu);
 
     // Shared vertical-flow step, reused by every slide that stacks a variable number of text rows
-    // (module contenu checklist, évaluation labels): advances the cursor `y` past a text block using
-    // its REAL measured wrap height — never a fixed/assumed one — plus `innerPad` (padding baked into
-    // the returned box height) and `outerGap` (space before the next block). Every "chevauchement" bug
-    // reported against this deck traced back to some element positioned from a guessed offset instead
-    // of this: a `Math.Min(height, remainingSpace)` clamp that shrank a box below what its own text
-    // needed (module contenu), a hardcoded "+440000" bar offset that never looked at how tall the
-    // label above it actually rendered (évaluation), and that same label being measured with the
-    // wrong (non-bold) width factor even though it renders bold. Neither mistake is possible once
-    // every caller advances through this one function (with the right `bold` flag) instead of
-    // computing its own offset.
+    // (évaluation labels): advances the cursor `y` past a text block using its REAL measured wrap
+    // height — never a fixed/assumed one — plus `innerPad` (padding baked into the returned box
+    // height) and `outerGap` (space before the next block).
     private static long NextRow(ref long y, string text, int sizePt, long widthEmu, long innerPad, long outerGap, bool bold = false)
     {
         var boxHeight = MeasureTextHeight(text, sizePt, widthEmu, bold) + innerPad;
@@ -228,21 +212,14 @@ public class FormationPptxExportService : IFormationPptxExportService
         return boxHeight;
     }
 
-    // Cuts at the last space at or before maxChars, never mid-word — a raw t[..maxChars] cut produces
-    // garbage like "d'identifi…" wherever the limit happened to land inside a word, which then visibly
-    // overlaps whatever text comes next. Only falls back to a hard character cut if there's no space
-    // to use (a single very long word) or the nearest space is so early it would throw away most of
-    // the budget for no good reason.
+    // Cuts at the last space at or before maxChars, never mid-word. Used for short labels (titles,
+    // footers, evaluation names). For sentences shown in full on a slide, use ShortenAtBoundary.
     private static string Truncate(string? text, int maxChars)
     {
         if (string.IsNullOrWhiteSpace(text)) return "";
         var t = text.Trim();
         if (t.Length <= maxChars) return t;
 
-        // Always break at the last space in the cut window when one exists — a "don't throw away too
-        // much of the budget" threshold here was exactly what still let short/tight budgets (livrable,
-        // badges) fall through to a mid-word cut. The only remaining hard cut is a genuine no-space
-        // case (one very long word), which is unavoidable without hyphenation.
         var cut = t[..maxChars];
         var lastSpace = cut.LastIndexOf(' ');
         if (lastSpace > 0) cut = cut[..lastSpace];
@@ -250,10 +227,7 @@ public class FormationPptxExportService : IFormationPptxExportService
     }
 
     // How many characters of the given text can actually fit in widthEmu at sizePt over maxLines,
-    // respecting the same average-glyph-width model EstimateLineCount uses — so a Truncate() budget
-    // can be sized from the real box instead of an eyeballed constant. Callers pass the *smallest*
-    // font size they'd ever render at (their FitFontSize minSize), i.e. the worst case for how much
-    // text fits, so the result is never over-generous relative to what the final rendered size allows.
+    // respecting the same average-glyph-width model EstimateLineCount uses.
     private static int MaxCharsForBox(long widthEmu, int sizePt, int maxLines, bool bold = false)
     {
         var widthPt = widthEmu / (double)EmuPerPoint;
@@ -270,11 +244,45 @@ public class FormationPptxExportService : IFormationPptxExportService
         return minSize;
     }
 
-    // ---------- Slide builders ----------
+    // FitFontSize measures with Segoe UI's glyph width; headings are set in Georgia, which is wider, so a
+    // title chosen with the Segoe estimate could wrap to more lines than planned. This one measures with
+    // the font that is actually rendered.
+    private static int FitFontSizeFont(string text, long widthEmu, int startSize, int minSize, int maxLines, string font)
+    {
+        for (var size = startSize; size >= minSize; size -= 2)
+        {
+            var lineHeight = (long)Math.Round(size * 1.32 * EmuPerPoint);
+            if (MeasureTextHeightFont(text, size, widthEmu, font) <= maxLines * lineHeight) return size;
+        }
+        return minSize;
+    }
 
-    // Spec: title + subtitle, duration + target audience on ONE line, no logo/decorative clutter.
-    // Simplified from the previous split hero-panel + stat-tile-stack layout, which put an icon,
-    // a kicker label, and three separate cards on a slide the brief says should carry none of that.
+    // Last-resort shortening, used instead of Truncate() wherever a sentence is shown in full on a slide.
+    // Prefers ending on a sentence boundary, then on a clause boundary (closed with a full stop), and only
+    // falls back to a word-boundary "…" when neither exists in the budget.
+    private static string ShortenAtBoundary(string? text, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var t = text.Trim();
+        if (t.Length <= maxChars) return t;
+
+        var window = t[..(maxChars + 1)];
+        int Last(string s) => window.LastIndexOf(s, StringComparison.Ordinal);
+
+        var sentence = Math.Max(Last(". "), Math.Max(Last("; "), Last("! ")));
+        if (sentence >= maxChars / 3)
+        {
+            var cut = window[..(sentence + 1)].TrimEnd();
+            return cut.EndsWith('.') || cut.EndsWith('!') ? cut : cut.TrimEnd(';', ',') + ".";
+        }
+
+        var clause = Math.Max(Last(", "), Last(" : "));
+        if (clause >= maxChars / 2)
+            return window[..clause].TrimEnd() + ".";
+
+        return Truncate(t, maxChars);
+    }
+
     // ---------- Shape primitives ----------
 
     private static P.ShapeTree NewShapeTree() => new(
@@ -284,10 +292,7 @@ public class FormationPptxExportService : IFormationPptxExportService
             new P.ApplicationNonVisualDrawingProperties()),
         new P.GroupShapeProperties());
 
-    // Full-width colored band with a bold title + muted-white subtitle — used by every non-title,
-    // non-closing slide instead of the old thin 1.5pt accent line. Title sits at TitlePt (36-40pt
-    // band, spec-mandated slide-title scale); the subtitle is a caption, not body copy, so it stays
-    // smaller than BodyPt by design.
+    // Shared footer (formation title + "N / total") added to every slide from one template.
     private static void AddFooter(P.ShapeTree tree, ref uint id, string formationTitre, int slideNumber, int totalSlides, bool onDark)
     {
         var color = onDark ? Craie : Ardoise;
@@ -299,8 +304,6 @@ public class FormationPptxExportService : IFormationPptxExportService
             $"{slideNumber} / {totalSlides}", 10, false, color, alpha, align: D.TextAlignmentTypeValues.Right);
     }
 
-    // Rounded card with a soft drop shadow — the shadow is what makes a flat colored rectangle read as
-    // an elevated "card" rather than a plain filled box.
     private static D.AdjustValueList BuildAdjustList(int? cornerAdj) =>
         cornerAdj is { } adj ? new D.AdjustValueList(new D.ShapeGuide { Name = "adj", Formula = $"val {adj}" }) : new D.AdjustValueList();
 
@@ -384,8 +387,8 @@ public class FormationPptxExportService : IFormationPptxExportService
     }
 
     // Single-run text with a uniform alpha applied to its color — used for "muted white" subtitles/
-    // labels sitting on a colored/gradient background, where a plain darker hex wouldn't read as part
-    // of the same surface.
+    // labels sitting on a colored background, where a plain darker hex wouldn't read as part of the
+    // same surface.
     private static void AddTextAlpha(
         P.ShapeTree tree, uint id, string name, long x, long y, long cx, long cy,
         string text, int sizePt, bool bold, string colorHex, int alphaPct,
@@ -429,10 +432,6 @@ public class FormationPptxExportService : IFormationPptxExportService
     // ==================================================================================
     // ---------- "Cahier & Tableau" design direction (notebook & chalkboard) ----------
     // ==================================================================================
-    // The shipped visual language for the whole deck (GeneratePptx() above builds every slide from
-    // these). Approved after three iterations on the Vue d'ensemble slide alone (a roadmap-style
-    // timeline, then an hour-by-day grid, both still reading as generic chart components; a real
-    // table-of-contents layout is what actually broke from that pattern).
 
     private const string Tableau = "8B0000";   // chalkboard — flat structural fields, never a gradient
     private const string Craie = "F4EFE1";     // chalk — text on Tableau
@@ -442,15 +441,12 @@ public class FormationPptxExportService : IFormationPptxExportService
     private const string Ardoise = "2E2A23";   // slate ink — body text on paper
     private const string FontDisplay = "Georgia";
 
-    // Real French school-subject binder colors, used only for module color-coding — deliberately not
-    // a generic categorical palette (blue/purple/teal/orange in rotation reads as "any SaaS app's
-    // category tags"; this reads as an actual cahier de textes).
+    // Real French school-subject binder colors, used only for module color-coding.
     private static readonly string[] SubjectPalette =
         ["2D5F8A", "A9682F", "4C7A5D", "6B4E82", "D9791C", "B84C6E", "C9A227"];
     private static string SubjectColor(int numero) => SubjectPalette[(numero - 1 + SubjectPalette.Length) % SubjectPalette.Length];
 
-    // A folded page corner — the one "decorative" mark in this direction, and unlike the previous
-    // version's empty circles it has a literal referent (a well-thumbed notebook's dog-eared page).
+    // A folded page corner — the one "decorative" mark in this direction.
     private static void AddDogEar(P.ShapeTree tree, uint id, string baseColor)
     {
         const long size = 420000L;
@@ -472,34 +468,27 @@ public class FormationPptxExportService : IFormationPptxExportService
         tree.Append(shape);
     }
 
-    // The red vertical rule of ruled notebook paper — this IS the page-identity element, replacing
-    // the previous version's full-width colored gradient band on every content slide.
+    // The red vertical rule of ruled notebook paper — the page-identity element of every content slide.
     private static void AddMarginRule(P.ShapeTree tree, ref uint id)
     {
         const long x = 1150000L;
         AddRectangle(tree, id++, "marginRule", x, 0, 9525, SlideHeight, EncreRouge);
     }
 
-    // Faint horizontal hairlines suggesting ruled paper texture — subtle, not a decorative device on
-    // its own; it reads correctly only because the page is already established as "paper" by color +
-    // margin rule.
+    // Faint horizontal hairlines suggesting ruled paper texture.
     private static void AddRuledLines(P.ShapeTree tree, ref uint id, long x, long y, long width, long bottom, long spacing)
     {
         for (var ly = y; ly < bottom; ly += spacing)
             AddRectangle(tree, id++, $"rule{ly}", x, ly, width, 6350, Ardoise, alphaPct: 8);
     }
 
-    // A highlighter stroke behind text, standing in for the previous version's colored left accent
-    // bar — the mark a student actually makes to flag the important sentence in a paragraph.
+    // A highlighter stroke behind text.
     private static void AddHighlightMark(P.ShapeTree tree, ref uint id, long x, long y, long cx, long cy)
     {
         AddRectangle(tree, id++, $"highlight{id}", x, y, cx, cy, Surligneur, alphaPct: 55);
     }
 
     // A binder divider tab — sharp corners, flush-left label, filled in the module's subject color.
-    // Replaces the uniform rounded pill badge used for every kind of label in the previous version
-    // (méthode, évaluation status, ...): a tab reads as "this belongs to this module/category", which
-    // is literally what it's used for, instead of being one generic shape reused for everything.
     private static void AddTab(P.ShapeTree tree, ref uint id, long x, long y, string text, string fillColor, string textColor, int sizePt)
     {
         var width = Math.Max(900000L, 260000L + text.Length * sizePt * 7200L);
@@ -510,7 +499,9 @@ public class FormationPptxExportService : IFormationPptxExportService
     }
 
     // Slide 1 — Titre: a flat chalkboard field (never a gradient), chalk-white Georgia title, a plain
-    // chalk underline rule instead of a decorative circle, duration + public cible on one line.
+    // chalk underline rule, then sous-titre, durée and public cible shown IN FULL (wrapped over as many
+    // lines as they need). The whole block is vertically centred from its real measured height, so a
+    // long sous-titre/public cible can never be cut with "…" or run off the bottom of the slide.
     private static P.ShapeTree BuildTitleSlideV2(Formation formation, ObjectifsData objectifs)
     {
         var tree = NewShapeTree();
@@ -520,46 +511,49 @@ public class FormationPptxExportService : IFormationPptxExportService
         AddRectangle(tree, id++, "board", 0, 0, SlideWidth, SlideHeight, Tableau);
 
         var titre = Truncate(formation.Titre, MaxCharsForBox(contentWidth, TitlePt, 3));
-        var titreSize = FitFontSize(titre, contentWidth, 44, TitlePt, 3);
-        var titreY = 2200000L;
+        var titreSize = FitFontSizeFont(titre, contentWidth, 44, TitlePt, 3, FontDisplay);
         var titreHeight = MeasureTextHeightFont(titre, titreSize, contentWidth, FontDisplay);
-        AddTextFont(tree, id++, "titre", Margin, titreY, contentWidth, titreHeight, titre, titreSize, true, Craie, FontDisplay);
 
-        var ruleY = titreY + titreHeight + 220000;
-        AddRectangle(tree, id++, "chalkRule", Margin, ruleY, 2400000L, 12700, Craie, alphaPct: 70);
+        var sousTitre = objectifs.SousTitre?.Trim();
+        var sousHeight = string.IsNullOrEmpty(sousTitre) ? 0L : MeasureTextHeight(sousTitre, BodyMinPt, contentWidth);
 
-        var afterY = ruleY + 380000;
-        if (!string.IsNullOrWhiteSpace(objectifs.SousTitre))
+        var dureeLine = formation.DureeEstimee is { } duree ? $"⏱  {duree:0.#} heures" : null;
+        var publicLine = !string.IsNullOrWhiteSpace(objectifs.PublicCible) ? $"🎯  {objectifs.PublicCible.Trim()}" : null;
+        var dureeHeight = dureeLine is null ? 0L : MeasureTextHeight(dureeLine, BodyMinPt, contentWidth, bold: true);
+        var publicHeight = publicLine is null ? 0L : MeasureTextHeight(publicLine, BodyMinPt, contentWidth, bold: true);
+
+        const long ruleGap = 220000L, afterRuleGap = 380000L, blockGap = 160000L;
+        var total = titreHeight + ruleGap + 12700 + afterRuleGap
+            + (sousHeight > 0 ? sousHeight + blockGap * 2 : 0)
+            + (dureeHeight > 0 ? dureeHeight + blockGap : 0)
+            + publicHeight;
+        var y = Math.Max(500000L, (SlideHeight - 400000L - total) / 2);
+
+        AddTextFont(tree, id++, "titre", Margin, y, contentWidth, titreHeight, titre, titreSize, true, Craie, FontDisplay);
+        y += titreHeight + ruleGap;
+
+        AddRectangle(tree, id++, "chalkRule", Margin, y, 2400000L, 12700, Craie, alphaPct: 70);
+        y += 12700 + afterRuleGap;
+
+        if (sousHeight > 0)
         {
-            var sousTitre = Truncate(objectifs.SousTitre, MaxCharsForBox(contentWidth, CaptionPt, 1));
-            AddTextAlpha(tree, id++, "sousTitre", Margin, afterY, contentWidth, 400000, sousTitre, CaptionPt, false, Craie, 85);
-            afterY += 560000;
+            AddTextAlpha(tree, id++, "sousTitre", Margin, y, contentWidth, sousHeight, sousTitre!, BodyMinPt, false, Craie, 85);
+            y += sousHeight + blockGap * 2;
         }
-
-        var line = string.Join("     ", new[]
+        if (dureeLine is not null)
         {
-            formation.DureeEstimee is { } duree ? $"⏱  {duree:0.#} heures" : null,
-            !string.IsNullOrWhiteSpace(objectifs.PublicCible) ? $"🎯  {Truncate(objectifs.PublicCible, 60)}" : null,
-        }.Where(s => s is not null));
-        if (line.Length > 0)
-            AddTextAlpha(tree, id, "infoLine", Margin, afterY, contentWidth, 500000, line, BodyMinPt, true, Craie, 92);
+            AddTextAlpha(tree, id++, "duree", Margin, y, contentWidth, dureeHeight, dureeLine, BodyMinPt, true, Craie, 92);
+            y += dureeHeight + blockGap;
+        }
+        if (publicLine is not null)
+            AddTextAlpha(tree, id++, "public", Margin, y, contentWidth, publicHeight, publicLine, BodyMinPt, true, Craie, 92);
 
         return tree;
     }
 
     // Slide 2 — Sommaire: a deck-level table of contents (section name + dot leader + the slide number
-    // it actually starts on), one row per top-level section that ended up in the deck — Contexte,
-    // Objectifs pédagogiques, Bénéfices, Vue d'ensemble, the module block as a single entry, Test de
-    // positionnement, Évaluation, Ressources. Only emitted when `entries` is non-empty (GeneratePptx
-    // already only calls this when `sections` isn't empty). Same row-number/dot-leader/page-number
-    // layout as BuildVueDEnsembleSlidesV2's module TOC below, just one level up (sections, not
-    // modules) and without a duration column, since a section can span several slides. Paginates at
-    // the same 5-rows-per-page as every sibling list slide in this deck (Vue d'ensemble, Objectifs
-    // pédagogiques, ...) — a formation with every optional section present (Contexte, Objectifs,
-    // Bénéfices, Vue d'ensemble, Modules, Test de positionnement, Évaluation, Ressources) reaches 8
-    // rows, which a single fixed-height slide can't fit without the numero glyph (30pt, unscaled)
-    // overrunning its row — exactly the class of "fixed division, not measured" bug already fixed
-    // elsewhere in this file.
+    // it actually starts on), one row per top-level section that ended up in the deck. Only emitted
+    // when `entries` is non-empty. Paginates at 5 rows per page like every sibling list slide.
     private static List<P.ShapeTree> BuildSommaireSlidesV2(List<(string Label, int SlideNumber)> entries)
     {
         if (entries.Count == 0) return [];
@@ -600,7 +594,7 @@ public class FormationPptxExportService : IFormationPptxExportService
                 AddTextFont(tree, id++, $"titre{i}", titleX, y, titleWidth, rowHeight, titre, titreSize, false, Ardoise, FontDisplay,
                     center: true, align: D.TextAlignmentTypeValues.Left);
 
-                // Dot leader — same device as the module TOC below, leading the eye to the slide number.
+                // Dot leader — leads the eye to the slide number.
                 for (var dx = leaderX; dx <= leaderRight; dx += 165000L)
                     AddRectangle(tree, id++, $"dot{i}_{dx}", dx, centerY - 12700, 25400, 25400, Ardoise, D.ShapeTypeValues.Ellipse, alphaPct: 45);
 
@@ -618,13 +612,9 @@ public class FormationPptxExportService : IFormationPptxExportService
         return pages;
     }
 
-    // Slide 5 — Vue d'ensemble du programme: a real "sommaire" (textbook table of contents) —
-    // chapter number, title, a dotted leader, the duration. No bars, no chart, no numbered circles on
-    // cards: this replaced two earlier attempts (a roadmap-style timeline, then an hour-by-day grid)
-    // that both still read as generic chart components under a school-themed coat of paint — a TOC
-    // has no chart-shaped ancestor to be mistaken for. Paginates for a module count large enough that
-    // rows would otherwise collapse to an unreadable height, the same discipline the previous
-    // version's Agenda slide needed for the same reason.
+    // Vue d'ensemble du programme: a real "sommaire" (textbook table of contents) — chapter number,
+    // title, a dotted leader, the duration. Paginates for a module count large enough that rows would
+    // otherwise collapse to an unreadable height.
     private static List<P.ShapeTree> BuildVueDEnsembleSlidesV2(List<ModuleCard> modules)
     {
         if (modules.Count == 0) return [];
@@ -652,10 +642,7 @@ public class FormationPptxExportService : IFormationPptxExportService
                 : $"{modules.Count} module(s)  ·  {totalHeures:0.#}h au total";
             AddText(tree, id++, "subheading", left, 1250000, SlideWidth - left - Margin, 350000, [(subtitle, CaptionPt, false, Ardoise)]);
 
-            // Four columns: chapter number | title | dotted leader | duration. The leader lives in its
-            // own fixed gap rather than starting where each title's text happens to end (which OpenXml
-            // can't measure) — exactly how a printed TOC's dot leader works, since titles of very
-            // different lengths all still reach the same page-number column.
+            // Four columns: chapter number | title | dotted leader | duration.
             var right = SlideWidth - Margin;
             var numX = left; var numWidth = 750000L;
             var titleX = numX + numWidth + 150000L; var titleWidth = 5300000L;
@@ -680,8 +667,6 @@ public class FormationPptxExportService : IFormationPptxExportService
                 AddTextFont(tree, id++, $"titre{m.Numero}", titleX, y, titleWidth, rowHeight, titre, titreSize, false, Ardoise, FontDisplay,
                     center: true, align: D.TextAlignmentTypeValues.Left);
 
-                // Dot leader — small evenly-spaced marks, not a chart element, but the same device a
-                // printed table of contents uses to lead the eye across to the page number.
                 for (var dx = leaderX; dx <= leaderRight; dx += 165000L)
                     AddRectangle(tree, id++, $"dot{m.Numero}_{dx}", dx, centerY - 12700, 25400, 25400, Ardoise, D.ShapeTypeValues.Ellipse, alphaPct: 45);
 
@@ -700,117 +685,127 @@ public class FormationPptxExportService : IFormationPptxExportService
         return pages;
     }
 
-    // Slide 6+ — Module: a notebook double-page. Left margin column (flat Tableau, not a gradient
-    // panel) carries the module number like a textbook chapter number, plus a subject-colored spine
-    // strip. The right page is faintly ruled and dominated by the contenu checklist — this is also
-    // the fix for "empty bottom-right": content is now the primary element filling the page, not an
-    // afterthought card competing with badges/bars for leftover space.
-    private static P.ShapeTree BuildModuleSlideV2(ModuleCard m)
+    // Module slides: a notebook double-page.
+    //  - Left column (flat Tableau, repeated identically on every slide of the module): the module number
+    //    like a textbook chapter number, the duration, the méthode, and the "À RENDRE" livrable — so the
+    //    livrable is on EVERY module slide, whatever the length of the contenu.
+    //  - Right page (faintly ruled): title, objectif, then ALL contenu bullets, shown in full. Bullets
+    //    that don't fit move to a continuation slide ("MODULE (SUITE)") instead of being shortened or
+    //    dropped.
+    private static List<P.ShapeTree> BuildModuleSlidesV2(ModuleCard m)
     {
-        var tree = NewShapeTree();
-        uint id = 2;
-        var color = SubjectColor(m.Numero);
-
         const long panelWidth = 3200000L;
-        AddRectangle(tree, id++, "panel", 0, 0, panelWidth, SlideHeight, Tableau);
-        AddRectangle(tree, id++, "spine", 0, 0, 90000, SlideHeight, color);
-
-        AddTextFont(tree, id++, "moduleLabel", Margin, 500000, panelWidth - Margin, 350000, "MODULE", 12, true, Craie, Font);
-        AddTextFont(tree, id++, "numero", Margin, 900000, panelWidth - Margin, 1500000, m.Numero.ToString(), 72, true, Craie, FontDisplay);
-        if (m.DureeHeures is { } duree)
-            AddTextAlpha(tree, id++, "duree", Margin, SlideHeight - 750000, panelWidth - Margin, 400000,
-                $"⏱  {duree:0.#} heures", BodyMinPt, true, Craie, 88);
-
+        var color = SubjectColor(m.Numero);
         var bodyLeft = panelWidth + 500000;
         var bodyWidth = SlideWidth - bodyLeft - Margin;
         var bottomLimit = SlideHeight - Margin - 350000;
+        var textWidth = bodyWidth - 60000;
+        var bulletWidth = textWidth - 500000;
+        var panelTextWidth = panelWidth - Margin - 250000;
+        var panelBottom = SlideHeight - 700000L;
 
-        AddRectangle(tree, id++, "pageBg", panelWidth, 0, SlideWidth - panelWidth, SlideHeight, Papier);
-        AddRuledLines(tree, ref id, bodyLeft, 1900000L, bodyWidth, bottomLimit, 560000L);
-
-        var titre = Truncate(m.Titre, MaxCharsForBox(bodyWidth, BodyMinPt, 2));
-        var titreSize = FitFontSize(titre, bodyWidth, TitlePt, BodyMinPt, 2);
+        var titre = Truncate(m.Titre, MaxCharsForBox(bodyWidth, BodyMinPt, 3));
+        var titreSize = FitFontSizeFont(titre, bodyWidth, TitlePt, BodyMinPt, 2, FontDisplay);
         var titreHeight = MeasureTextHeightFont(titre, titreSize, bodyWidth, FontDisplay);
-        AddTextFont(tree, id++, "titre", bodyLeft, 420000, bodyWidth, titreHeight, titre, titreSize, true, color, FontDisplay);
+        var pageTop = 420000L + titreHeight + 260000;
 
-        var y = 420000L + titreHeight + 260000;
+        // Méthode lines (left panel).
+        var methodeLines = new List<string>();
+        if (!string.IsNullOrWhiteSpace(m.Methode?.Type)) methodeLines.Add(m.Methode!.Type!.Trim());
+        if (m.Methode is { PctTheorie: { } pctTh, PctPratique: { } pctPr })
+            methodeLines.Add($"{pctTh:0}% théorie · {pctPr:0}% pratique");
+        else if (m.Methode?.PctPratique is { } onlyPr)
+            methodeLines.Add($"{onlyPr:0}% pratique");
 
-        if (!string.IsNullOrWhiteSpace(m.Objectif) && y < bottomLimit)
+        var livrableText = string.IsNullOrWhiteSpace(m.Livrable) ? null : m.Livrable.Trim();
+
+        var pages = new List<P.ShapeTree>();
+        P.ShapeTree tree = null!;
+        uint id = 2;
+        long y = 0;
+
+        // One page = left cover panel (identical on every page of the module) + paper page with the title.
+        void StartPage(bool continuation)
         {
-            // Capped at 2 lines (was 3) — contenu is the slide's primary content (per the original
-            // "empty bottom-right" fix, it's meant to dominate the page), so objectif no longer gets
-            // to eat a 3rd line's worth of height at contenu's expense; a long objectif truncates a
-            // little more instead of a contenu bullet disappearing entirely.
-            var textWidth = bodyWidth - 60000;
-            var objectif = Truncate(m.Objectif, MaxCharsForBox(textWidth, BodyMinPt, 2));
-            var objSize = FitFontSize(objectif, textWidth, BodyPt, BodyMinPt, 2);
+            tree = NewShapeTree();
+            id = 2;
+
+            AddRectangle(tree, id++, "panel", 0, 0, panelWidth, SlideHeight, Tableau);
+            AddRectangle(tree, id++, "spine", 0, 0, 90000, SlideHeight, color);
+            AddTextFont(tree, id++, "moduleLabel", Margin, 500000, panelTextWidth, 350000,
+                continuation ? "MODULE (SUITE)" : "MODULE", 12, true, Craie, Font);
+            AddTextFont(tree, id++, "numero", Margin, 900000, panelTextWidth, 1500000,
+                m.Numero.ToString(), 72, true, Craie, FontDisplay);
+
+            var py = 2450000L;
+            if (m.DureeHeures is { } dureeH)
+            {
+                AddTextAlpha(tree, id++, "duree", Margin, py, panelTextWidth, 400000,
+                    $"⏱  {dureeH:0.#} heures", BodyMinPt, true, Craie, 90);
+                py += 520000;
+            }
+            foreach (var line in methodeLines)
+            {
+                var lineH = MeasureTextHeight(line, 14, panelTextWidth);
+                AddTextAlpha(tree, id++, "methode", Margin, py, panelTextWidth, lineH, line, 14, false, Craie, 80);
+                py += lineH + 60000;
+            }
+
+            if (livrableText is not null)
+            {
+                py += 240000;
+                AddTextAlpha(tree, id++, "livrableLabel", Margin, py, panelTextWidth, 300000, "À RENDRE", 12, true, Craie, 75);
+                py += 340000;
+                var lineHeight = (long)Math.Round(14 * 1.32 * EmuPerPoint);
+                var maxLines = Math.Max(2, (int)((panelBottom - py) / lineHeight));
+                var livrable = ShortenAtBoundary(livrableText, MaxCharsForBox(panelTextWidth, 14, maxLines));
+                AddTextAlpha(tree, id++, "livrable", Margin, py, panelTextWidth,
+                    MeasureTextHeight(livrable, 14, panelTextWidth), livrable, 14, false, Craie, 95);
+            }
+
+            AddRectangle(tree, id++, "pageBg", panelWidth, 0, SlideWidth - panelWidth, SlideHeight, Papier);
+            AddRuledLines(tree, ref id, bodyLeft, 1900000L, bodyWidth, bottomLimit, 560000L);
+            AddTextFont(tree, id++, "titre", bodyLeft, 420000, bodyWidth, titreHeight, titre, titreSize, true, color, FontDisplay);
+
+            y = pageTop;
+        }
+
+        StartPage(false);
+
+        if (!string.IsNullOrWhiteSpace(m.Objectif))
+        {
+            var objectif = ShortenAtBoundary(m.Objectif, MaxCharsForBox(textWidth, BodyMinPt, 4));
+            var objSize = FitFontSize(objectif, textWidth, BodyPt, BodyMinPt, 4);
             var objHeight = MeasureTextHeight(objectif, objSize, textWidth);
-            if (y + objHeight <= bottomLimit)
+            // Highlight band drawn first (so it sits behind the text) — sized to the whole objectif block.
+            AddHighlightMark(tree, ref id, bodyLeft - 40000, y + 40000, textWidth + 80000, objHeight - 20000);
+            AddText(tree, id++, "objectif", bodyLeft, y, textWidth, objHeight, [(objectif, objSize, false, Ardoise)]);
+            y += objHeight + 260000;
+        }
+
+        // Every contenu bullet is shown in full; a bullet that doesn't fit moves to a continuation slide
+        // instead of being shortened or dropped.
+        const long bulletPad = 100000L, bulletGap = 90000L;
+        var contenu = (m.Contenu ?? []).Where(c => !string.IsNullOrWhiteSpace(c)).ToList();
+        for (var i = 0; i < contenu.Count; i++)
+        {
+            var text = ShortenAtBoundary(contenu[i], MaxCharsForBox(bulletWidth, BodyMinPt, 6));
+            var boxHeight = MeasureTextHeight(text, BodyMinPt, bulletWidth) + bulletPad;
+
+            if (y + boxHeight > bottomLimit && y > pageTop)
             {
-                // Highlight band drawn first (so it sits behind the text) — sized to the whole
-                // objectif block, not just one line, so it reads as one continuous highlighter stroke
-                // under a 1-2 line statement rather than a stray bar.
-                AddHighlightMark(tree, ref id, bodyLeft - 40000, y + 40000, textWidth + 80000, objHeight - 20000);
-                AddText(tree, id++, "objectif", bodyLeft, y, textWidth, objHeight, [(objectif, objSize, false, Ardoise)]);
-                y += objHeight + 320000;
+                pages.Add(tree);
+                StartPage(true);
             }
+
+            AddTextFont(tree, id++, $"check{i}", bodyLeft, y, 420000, boxHeight, "✓", 20, true, color, Font, center: true);
+            AddText(tree, id++, $"contenu{i}", bodyLeft + 500000, y, bulletWidth, boxHeight,
+                [(text, BodyMinPt, false, Ardoise)], anchor: D.TextAnchoringTypeValues.Center);
+            y += boxHeight + bulletGap;
         }
 
-        // Contenu — an actual checklist, sized to fill the remaining page rather than a small card.
-        var contenu = (m.Contenu ?? []).Where(c => !string.IsNullOrWhiteSpace(c)).Take(4).ToList();
-        if (contenu.Count > 0 && y < bottomLimit)
-        {
-            var innerWidth = bodyWidth - 60000;
-            var textWidth = innerWidth - 500000;
-            var budget2Lines = MaxCharsForBox(textWidth, BodyMinPt, 2);
-            var budget1Line = MaxCharsForBox(textWidth, BodyMinPt, 1);
-            foreach (var c in contenu)
-            {
-                // Never shrink a row below what its own text needs — that just moves the overflow
-                // onto whatever comes next. Instead, degrade gracefully: try the full 2-line budget
-                // first, and only if that genuinely doesn't fit, retry the same bullet truncated
-                // tighter to 1 line before giving up on it — a bullet that's still there but shorter
-                // beats a bullet that silently vanished (the previous version's "break on first miss"
-                // behavior, which dropped every remaining bullet the moment one didn't fit, even when
-                // a 1-line version of it clearly would have).
-                var text = Truncate(c, budget2Lines);
-                var height = MeasureTextHeight(text, BodyMinPt, textWidth);
-                if (y + height + 160000 + 140000 > bottomLimit)
-                {
-                    text = Truncate(c, budget1Line);
-                    height = MeasureTextHeight(text, BodyMinPt, textWidth);
-                    if (y + height + 160000 + 140000 > bottomLimit) continue; // still doesn't fit — skip only this one, keep trying the rest
-                }
-
-                var top = y;
-                var boxHeight = NextRow(ref y, text, BodyMinPt, textWidth, 160000, 140000);
-                AddTextFont(tree, id++, $"check{contenu.IndexOf(c)}", bodyLeft, top, 420000, boxHeight, "✓", 20, true, color, Font, center: true);
-                AddText(tree, id++, $"contenu{contenu.IndexOf(c)}", bodyLeft + 500000, top, textWidth, boxHeight,
-                    [(text, BodyMinPt, false, Ardoise)], anchor: D.TextAnchoringTypeValues.Center);
-            }
-            y += 160000;
-        }
-
-        string? methodeText = m.Methode switch
-        {
-            { PctPratique: { } pp } => $"{pp:0}% pratique",
-            { Type.Length: > 0 } => m.Methode.Type,
-            _ => null,
-        };
-        if (methodeText is not null && y + 500000 <= bottomLimit)
-        {
-            AddTab(tree, ref id, bodyLeft, y, methodeText, color, Craie, CaptionPt);
-            y += 460000 + 260000;
-        }
-
-        if (!string.IsNullOrWhiteSpace(m.Livrable) && y < bottomLimit)
-        {
-            var livrableBudget = Math.Max(20, MaxCharsForBox(bodyWidth, 16, 1) - "À rendre : ".Length);
-            var text = $"À rendre : {Truncate(m.Livrable, livrableBudget)}";
-            AddTextFont(tree, id, "livrable", bodyLeft, y, bodyWidth, 400000, text, 15, false, EncreRouge, Font, italic: true);
-        }
-
-        return tree;
+        pages.Add(tree);
+        return pages;
     }
 
     // ---------- Mechanical text shortening ----------
@@ -818,32 +813,18 @@ public class FormationPptxExportService : IFormationPptxExportService
     // mechanical transform (sentence-splitting, prefix-stripping) over the fields the generation call
     // already produced, not a summarization pass.
 
-    // "Contexte" is stored as a paragraph; a slide needs a few short bullets, not the paragraph
-    // verbatim. Splits on sentence-ending punctuation first — but real AI-generated text is sometimes
-    // one long clause with no internal '.'/';'/':' at all, which made a naive version of this return
-    // exactly ONE giant fragment. Falls back to commas, then to fixed-size word chunks, so the full
-    // text always reaches the slide as multiple bullets instead of silently collapsing to one.
+    // "Contexte" is stored as a paragraph; a slide needs a few bullets, not the paragraph verbatim.
+    // Splits on COMPLETE sentences only (never on commas — comma fragments like "en maîtrisant les
+    // notions de base" read as broken bullets). A single long sentence stays one bullet: the list
+    // renderer wraps it over several lines and paginates by measured height.
     private static List<string> SplitIntoShortBullets(string? text, int maxBullets)
     {
         if (string.IsNullOrWhiteSpace(text)) return [];
-        var t = text.Trim();
-
-        var bySentence = t.Split(['.', ';', ':', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(s => s.Length > 0).ToList();
-        if (bySentence.Count >= 2) return bySentence.Take(maxBullets).ToList();
-
-        var byComma = t.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Where(s => s.Length > 0).ToList();
-        if (byComma.Count >= 2) return byComma.Take(maxBullets).ToList();
-
-        var words = t.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (words.Length <= 1) return [t];
-        var chunkCount = Math.Min(maxBullets, Math.Max(1, (int)Math.Ceiling(words.Length / 12.0)));
-        var chunkSize = (int)Math.Ceiling(words.Length / (double)chunkCount);
-        var chunks = new List<string>();
-        for (var i = 0; i < words.Length; i += chunkSize)
-            chunks.Add(string.Join(' ', words.Skip(i).Take(chunkSize)));
-        return chunks;
+        return Regex.Split(text.Trim(), @"(?<=[.!?;])\s+|\n+")
+            .Select(s => s.Trim())
+            .Where(s => s.Length > 0)
+            .Take(maxBullets)
+            .ToList();
     }
 
     // A module objective is authored as "Être capable de <verbe + compétence>" or "Savoir <...>"
@@ -875,44 +856,58 @@ public class FormationPptxExportService : IFormationPptxExportService
     }
 
     // Shared list-slide renderer for Contexte, Objectifs pédagogiques, Test de positionnement, and
-    // Ressources et pratique — four separate near-duplicate builders in the previous version,
-    // consolidated into one: a colored tick + statement + ruled hairline per row, paginated the same
-    // way the module-count-scaling Vue d'ensemble/Objectifs slides need to be. `color` is per-item
-    // (module subject color for Objectifs pédagogiques, EncreRouge for the others).
+    // Ressources et pratique: a colored tick + statement + ruled hairline per row. Rows are shown in
+    // full (up to 5 lines each) and grouped into pages by their REAL measured height — never truncated
+    // to a fixed 2 lines, never dropped. `color` is per-item (module subject color for Objectifs
+    // pédagogiques, EncreRouge for the others).
     private static List<P.ShapeTree> BuildListSlidesV2(string title, IReadOnlyList<(string Text, string Color)> items)
     {
         if (items.Count == 0) return [];
 
-        const int maxRowsPerPage = 5;
-        var pageCount = (int)Math.Ceiling(items.Count / (double)maxRowsPerPage);
-        var pages = new List<P.ShapeTree>();
+        const int maxLinesPerItem = 5;
+        const long rowPad = 280000L;
+        const long left = 1550000L; // same fixed left edge AddPaperHeader uses
+        var top = 2100000L;
+        var bottom = SlideHeight - Margin - 400000L;
+        var textX = left + 500000L;
+        var textWidth = SlideWidth - Margin - textX;
 
-        for (var page = 0; page < pageCount; page++)
+        // Group rows into pages by their real measured height, so nothing is cut and nothing is dropped.
+        var groups = new List<List<(string Text, string Color, long Height)>>();
+        var current = new List<(string Text, string Color, long Height)>();
+        var cursor = top;
+        foreach (var (raw, color) in items)
         {
-            var pageItems = items.Skip(page * maxRowsPerPage).Take(maxRowsPerPage).ToList();
+            var text = ShortenAtBoundary(raw, MaxCharsForBox(textWidth, BodyMinPt, maxLinesPerItem));
+            var rowHeight = MeasureTextHeight(text, BodyMinPt, textWidth) + rowPad;
+            if (cursor + rowHeight > bottom && current.Count > 0)
+            {
+                groups.Add(current);
+                current = new List<(string Text, string Color, long Height)>();
+                cursor = top;
+            }
+            current.Add((text, color, rowHeight));
+            cursor += rowHeight;
+        }
+        if (current.Count > 0) groups.Add(current);
+
+        var pages = new List<P.ShapeTree>();
+        for (var page = 0; page < groups.Count; page++)
+        {
             var tree = NewShapeTree();
             uint id = 2;
-            var subtitle = pageCount > 1 ? $"page {page + 1}/{pageCount}" : "";
-            var left = AddPaperHeader(tree, ref id, title, subtitle);
-
-            var top = 2100000L;
-            var bottom = SlideHeight - Margin - 400000L;
-            var textX = left + 500000L;
-            var textWidth = SlideWidth - Margin - textX;
+            var subtitle = groups.Count > 1 ? $"page {page + 1}/{groups.Count}" : "";
+            AddPaperHeader(tree, ref id, title, subtitle);
 
             var y = top;
-            for (var i = 0; i < pageItems.Count && y < bottom; i++)
+            for (var i = 0; i < groups[page].Count; i++)
             {
-                var (rawText, color) = pageItems[i];
-                var text = Truncate(rawText, MaxCharsForBox(textWidth, BodyMinPt, 2));
-                var textHeight = MeasureTextHeight(text, BodyMinPt, textWidth);
-                var rowHeight = Math.Min(textHeight + 280000, bottom - y);
-
+                var (text, color, rowHeight) = groups[page][i];
                 AddRectangle(tree, id++, $"tick{i}", left, y + (rowHeight - 340000) / 2, 70000, 340000, color, cornerAdj: 20000);
-                AddText(tree, id++, $"text{i}", textX, y, textWidth, rowHeight, [(text, BodyMinPt, false, Ardoise)], anchor: D.TextAnchoringTypeValues.Center);
+                AddText(tree, id++, $"text{i}", textX, y, textWidth, rowHeight, [(text, BodyMinPt, false, Ardoise)],
+                    anchor: D.TextAnchoringTypeValues.Center);
                 if (y + rowHeight < bottom)
                     AddRectangle(tree, id++, $"rule{i}", left, y + rowHeight, SlideWidth - Margin - left, 6350, Ardoise, alphaPct: 10);
-
                 y += rowHeight;
             }
 
@@ -922,15 +917,15 @@ public class FormationPptxExportService : IFormationPptxExportService
         return pages;
     }
 
-    // Slide 2 — Contexte et enjeux.
+    // Contexte et enjeux.
     private static List<P.ShapeTree> BuildContexteSlidesV2(ObjectifsData objectifs)
     {
-        var bullets = SplitIntoShortBullets(objectifs.Contexte, 4);
+        var bullets = SplitIntoShortBullets(objectifs.Contexte, 6);
         return BuildListSlidesV2("Contexte et enjeux", bullets.Select(b => (b, EncreRouge)).ToList());
     }
 
-    // Slide 3 — Objectifs pédagogiques: one row per module, ticked in that module's own subject color
-    // so it stays visually linked to that module's later slide.
+    // Objectifs pédagogiques: one row per module, ticked in that module's own subject color so it stays
+    // visually linked to that module's later slide.
     private static List<P.ShapeTree> BuildObjectifsPedagogiquesSlidesV2(List<ModuleCard> modules)
     {
         var items = modules
@@ -941,7 +936,7 @@ public class FormationPptxExportService : IFormationPptxExportService
         return BuildListSlidesV2("Objectifs pédagogiques", items);
     }
 
-    // Slide N+1 — Test de positionnement et différenciation.
+    // Test de positionnement et différenciation.
     private static List<P.ShapeTree> BuildTestPositionnementSlidesV2(TestPositionnementData? test, ModuleBonus? bonus, List<ModuleCard> modules)
     {
         var hasBonus = bonus is { InclusDansTroncCommun: true } && !string.IsNullOrWhiteSpace(bonus.Titre);
@@ -963,16 +958,18 @@ public class FormationPptxExportService : IFormationPptxExportService
         return BuildListSlidesV2("Test de positionnement et différenciation", bullets.Select(b => (b, EncreRouge)).ToList());
     }
 
-    // Slide N+3 — Ressources et pratique.
+    // Ressources et pratique: format, intervenant and matériel are separate rows (the full matériel list
+    // is shown), followed by the pedagogical resources.
     private static List<P.ShapeTree> BuildRessourcesPratiqueSlidesV2(ObjectifsData objectifs)
     {
         var items = new List<string>();
         var mp = objectifs.ModalitesPratiques;
-        if (mp is not null && (!string.IsNullOrWhiteSpace(mp.Format) || mp.MaterielRequis is { Count: > 0 }))
+        if (mp is not null)
         {
-            var materiel = mp.MaterielRequis is { Count: > 0 } ? string.Join(", ", mp.MaterielRequis.Take(3)) : null;
-            var line = string.Join("  ·  ", new[] { mp.Format, mp.Intervenant, materiel }.Where(s => !string.IsNullOrWhiteSpace(s)));
-            if (line.Length > 0) items.Add(line);
+            if (!string.IsNullOrWhiteSpace(mp.Format)) items.Add($"Format : {mp.Format}");
+            if (!string.IsNullOrWhiteSpace(mp.Intervenant)) items.Add($"Intervenant : {mp.Intervenant}");
+            if (mp.MaterielRequis is { Count: > 0 })
+                items.Add($"Matériel requis : {string.Join(", ", mp.MaterielRequis)}");
         }
         foreach (var r in (objectifs.RessourcesPedagogiques ?? []).Take(6))
             if (!string.IsNullOrWhiteSpace(r)) items.Add(r);
@@ -980,17 +977,12 @@ public class FormationPptxExportService : IFormationPptxExportService
         return BuildListSlidesV2("Ressources et pratique", items.Select(i => (i, EncreRouge)).ToList());
     }
 
-    // Slide N+2 — Modalités d'évaluation: a bar chart (spec allows bars or a pie chart), restyled onto
-    // paper with subject colors — Continue/Finale is now a plain typographic tag (☑ / a red-pen-style
-    // "FINALE" stamp) instead of the previous version's one generic pill badge reused for everything.
+    // Modalités d'évaluation: a bar chart on paper with subject colors — Continue/Finale is a plain
+    // typographic tag (☑ / a red-pen-style "FINALE" stamp).
     //
-    // Paginates instead of truncating: the previous version `break`'d out of the loop the moment one
-    // item's real measured height didn't fit the remaining space on the page, which silently dropped
-    // every item after it — a formation with 5 évaluation entries could render only 3 bars with no
-    // indication 2 were missing (real bug: data loss at generation time, not a rendering overflow).
-    // Every item is grouped onto pages first (by the same real-measured-height math the single-page
-    // version used for its cutoff check), and every group becomes its own slide — so however many
-    // évaluation entries exist, all of them end up on some slide.
+    // Paginates instead of truncating: every item is grouped onto pages first (by the same
+    // real-measured-height math), and every group becomes its own slide — so however many évaluation
+    // entries exist, all of them end up on some slide.
     private static List<P.ShapeTree> BuildEvaluationSlidesV2(List<EvaluationItem> evaluation)
     {
         if (evaluation.Count == 0) return [];
@@ -1039,10 +1031,7 @@ public class FormationPptxExportService : IFormationPptxExportService
                 var item = pageItems[i];
                 var color = SubjectColor(baseIndex + i + 1);
                 var pct = item.Pct is { } p ? Math.Clamp(p, 0, 100) : 0;
-                // The label renders bold — bold:true must be threaded through every measurement of it
-                // (the truncation budget here AND the row-height/positioning below), or the two
-                // disagree and whichever one used the wrong (non-bold) width factor under-counts how
-                // tall it really is.
+                // The label renders bold — bold:true must be threaded through every measurement of it.
                 var nom = Truncate(item.Nom, MaxCharsForBox(labelWidth, BodyMinPt, 2, bold: true));
                 var tag = item.EstEvaluationContinue ? "☑ Continue" : "FINALE";
                 var tagColor = item.EstEvaluationContinue ? "4C7A5D" : EncreRouge;
@@ -1068,18 +1057,30 @@ public class FormationPptxExportService : IFormationPptxExportService
         return pages;
     }
 
-    // Slide 4 — Bénéfices pour l'entreprise: fiches bristol (index cards), staggered vertically with
-    // a flat solid offset "shadow" (a real card physically casting a shadow, not a blurred SaaS one)
-    // and a colored pin — sharp corners throughout, replacing the previous rounded-corner-shadow-card
-    // kit entirely.
-    private static P.ShapeTree? BuildBeneficesSlideV2(List<BeneficeEntreprise>? benefices)
+    private static readonly string[] EducationAudienceKeywords =
+        ["enseignant", "professeur", "etudiant", "eleve", "universit", "ecole", "lycee", "college", "scolaire", "etablissement"];
+
+    // "Bénéfices pour l'établissement" for a school/university audience, "…pour l'entreprise" otherwise.
+    // internal so FormationExportService (the PDF) can reuse it for the same heading.
+    internal static string BeneficesHeading(string? publicCible)
+    {
+        if (string.IsNullOrWhiteSpace(publicCible)) return "Bénéfices pour l'entreprise";
+        var normalized = NormalizeTitle(publicCible);
+        return EducationAudienceKeywords.Any(normalized.Contains)
+            ? "Bénéfices pour l'établissement"
+            : "Bénéfices pour l'entreprise";
+    }
+
+    // Bénéfices: fiches bristol (index cards), staggered vertically with a flat solid offset "shadow"
+    // and a colored pin — sharp corners throughout.
+    private static P.ShapeTree? BuildBeneficesSlideV2(List<BeneficeEntreprise>? benefices, string heading)
     {
         var items = (benefices ?? []).Where(b => !string.IsNullOrWhiteSpace(b.Titre)).Take(3).ToList();
         if (items.Count == 0) return null;
 
         var tree = NewShapeTree();
         uint id = 2;
-        AddPaperHeader(tree, ref id, "Bénéfices pour l'entreprise", "");
+        AddPaperHeader(tree, ref id, heading, "");
 
         const long cardWidth = 3300000L, cardHeight = 3600000L, gap = 500000L;
         var totalWidth = items.Count * cardWidth + (items.Count - 1) * gap;
@@ -1154,7 +1155,7 @@ public class FormationPptxExportService : IFormationPptxExportService
         return tree;
     }
 
-    // Text-measurement helpers parametrized by font family — the shared MeasureTextHeight/
+    // Text-measurement helper parametrized by font family — the shared MeasureTextHeight/
     // EstimateLineCount above assume Font (Segoe UI)'s average glyph width; Georgia runs slightly
     // wider, so headings set in it get their own char-width constant instead of silently under-
     // measuring and risking overflow.

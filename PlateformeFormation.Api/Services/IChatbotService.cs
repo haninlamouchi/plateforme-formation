@@ -16,4 +16,8 @@ public interface IChatbotService
 
     Task<string> AskGeneralAsync(
         string question, List<ChatTurn>? history = null, CancellationToken ct = default);
+        Task<string> AskPlatformAsync(
+        string question, string platformContext, List<ChatTurn>? history = null, CancellationToken ct = default);
+
+        
 }

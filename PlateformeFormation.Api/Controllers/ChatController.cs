@@ -13,8 +13,8 @@ namespace PlateformeFormation.Api.Controllers;
 [Authorize]
 public class ChatController : ControllerBase
 {
+  
     private readonly ApplicationDbContext _db;
-
     public ChatController(ApplicationDbContext db)
     {
         _db = db;

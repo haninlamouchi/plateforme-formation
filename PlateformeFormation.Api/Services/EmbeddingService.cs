@@ -5,75 +5,64 @@ namespace PlateformeFormation.Api.Services;
 
 public class EmbeddingService : IEmbeddingService
 {
+    public const int Dimensions = 768;
+
+    private const string Model = "gemini-embedding-001";
+    private const int MaxRetries = 4;
+
     private readonly HttpClient _http;
     private readonly string _apiKey;
-
-    // hf-inference only actively hosts a subset of embedding models — this one is
-    // multilingual (fits our French/English PDFs) and confirmed available on that provider.
-    private const string Model = "microsoft/harrier-oss-v1-0.6b";
-    private const int MaxTimeoutRetries = 2;
 
     public EmbeddingService(IHttpClientFactory factory, IConfiguration config)
     {
         _http = factory.CreateClient();
-        // Free-tier hf-inference can cold-start a model well past a short timeout even with
-        // wait_for_model — 60s (plus the retry below) gives a cold start room without hanging forever.
-        _http.Timeout = TimeSpan.FromSeconds(60);
-        _apiKey = config["HuggingFace:ApiKey"] ?? throw new InvalidOperationException("HuggingFace:ApiKey not configured.");
+        _http.Timeout = TimeSpan.FromSeconds(30);
+        _apiKey = config["Gemini:ApiKey"]
+            ?? throw new InvalidOperationException("Gemini:ApiKey not configured.");
     }
 
-    public async Task<float[]> GetEmbeddingAsync(string text, CancellationToken ct = default)
-    {
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                return await GetEmbeddingOnceAsync(text, ct);
-            }
-            // A NAT/proxy silently killing a slow connection surfaces as our own HttpClient.Timeout
-            // firing mid-read, indistinguishable from a real failure without this guard — one retry
-            // absorbs that instead of failing the whole chatbot/indexing request on infra flakiness
-            // alone. Same pattern already used by FormationGenerationService/FormationCorrectionService
-            // for their NVIDIA calls; this file just never had it.
-            catch (TaskCanceledException) when (attempt < MaxTimeoutRetries && !ct.IsCancellationRequested)
-            {
-            }
-        }
-    }
-
-    private async Task<float[]> GetEmbeddingOnceAsync(string text, CancellationToken ct)
+    public async Task<float[]> GetEmbeddingAsync(string text, CancellationToken ct = default, bool isQuery = false)
     {
         var body = JsonSerializer.Serialize(new
         {
-            inputs = text,
-            options = new { wait_for_model = true }
+            model = $"models/{Model}",
+            content = new { parts = new[] { new { text } } },
+            taskType = isQuery ? "RETRIEVAL_QUERY" : "RETRIEVAL_DOCUMENT",
+            outputDimensionality = Dimensions
         });
 
-        using var request = new HttpRequestMessage(HttpMethod.Post,
-            $"https://router.huggingface.co/hf-inference/models/{Model}");
-        request.Headers.Add("Authorization", $"Bearer {_apiKey}");
-        request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+        for (var attempt = 0; ; attempt++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post,
+                $"https://generativelanguage.googleapis.com/v1beta/models/{Model}:embedContent");
+            request.Headers.Add("x-goog-api-key", _apiKey);
+            request.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
-        var response = await _http.SendAsync(request, ct);
-        var json = await response.Content.ReadAsStringAsync(ct);
+            var response = await _http.SendAsync(request, ct);
+            var json = await response.Content.ReadAsStringAsync(ct);
 
-        if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException($"HuggingFace embedding request failed ({(int)response.StatusCode}): {json}");
+            // Rate limited (free tier): wait and retry instead of failing.
+            if ((int)response.StatusCode == 429 && attempt < MaxRetries)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3 * (attempt + 1)), ct);
+                continue;
+            }
 
-        using var doc = JsonDocument.Parse(json);
-        return ParseEmbedding(doc.RootElement);
+            if (!response.IsSuccessStatusCode)
+                throw new InvalidOperationException(
+                    $"Gemini embedding request failed ({(int)response.StatusCode}): {json}");
+
+            using var doc = JsonDocument.Parse(json);
+            var vector = doc.RootElement.GetProperty("embedding").GetProperty("values")
+                .EnumerateArray().Select(e => e.GetSingle()).ToArray();
+            return Normalize(vector);
+        }
     }
 
-    // HuggingFace returns either a flat array of floats (one sentence embedding)
-    // or a nested array (one embedding per input) — we always send a single input,
-    // so a nested response means we take its first (and only) element.
-    private static float[] ParseEmbedding(JsonElement root)
+    // Reduced-dimension vectors are not unit length, so normalize them.
+    private static float[] Normalize(float[] v)
     {
-        if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() == 0)
-            throw new InvalidOperationException("Unexpected embedding response shape.");
-
-        var first = root[0];
-        var vector = first.ValueKind == JsonValueKind.Array ? first : root;
-        return vector.EnumerateArray().Select(e => e.GetSingle()).ToArray();
+        var norm = MathF.Sqrt(v.Sum(x => x * x));
+        return norm == 0 ? v : v.Select(x => x / norm).ToArray();
     }
 }

@@ -21,13 +21,18 @@ public class ChatbotController : ControllerBase
     private readonly IChatbotService _chatbot;
     private readonly IDocumentSummaryService _summary;
     private readonly IDocumentCompetenceService _competences;
+    private readonly IPlatformInsightService _platform;
+    private readonly ILogger<ChatbotController> _logger;
 
     public ChatbotController(
         ApplicationDbContext db, IRetrievalService retrieval, IChatbotService chatbot,
-        IDocumentSummaryService summary, IDocumentCompetenceService competences)
+        IDocumentSummaryService summary, IDocumentCompetenceService competences, IPlatformInsightService platform,
+        ILogger<ChatbotController> logger)
     {
         _db = db; _retrieval = retrieval; _chatbot = chatbot;
         _summary = summary; _competences = competences;
+        _platform = platform;
+        _logger = logger;
     }
 
     private int CurrentUserId() => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -66,7 +71,9 @@ public class ChatbotController : ControllerBase
             .ToList();
 
         var intent = ChatIntentDetector.Detect(req.Question);
-
+        
+        if (intent == ChatIntent.Plateforme)
+            return await HandlePlatformIntent(req, history);
         if (intent != ChatIntent.Question)
             return await HandleDocumentLevelIntent(intent, req, history);
 
@@ -84,19 +91,29 @@ public class ChatbotController : ControllerBase
                 .ToListAsync();
         }
 
-        var retrievalQueries = await _chatbot.BuildRetrievalQueriesAsync(req.Question, history, HttpContext.RequestAborted);
         var bestBySegment = new Dictionary<int, RetrievedSegment>();
-        foreach (var query in retrievalQueries)
+        try
         {
-            var matches = await _retrieval.SearchAsync(
-                query, topK: 5, req.DocumentId, req.CategorieId, minScore: 0.30f,
-                allowedDocumentIds: allowedDocumentIds, ct: HttpContext.RequestAborted);
+            var retrievalQueries = await _chatbot.BuildRetrievalQueriesAsync(req.Question, history, HttpContext.RequestAborted);
 
-            foreach (var match in matches)
+            foreach (var query in retrievalQueries)
             {
-                if (!bestBySegment.TryGetValue(match.SegmentId, out var previous) || match.Score > previous.Score)
-                    bestBySegment[match.SegmentId] = match;
+                var matches = await _retrieval.SearchAsync(
+                    query, topK: 5, req.DocumentId, req.CategorieId, minScore: 0.30f,
+                    allowedDocumentIds: allowedDocumentIds, ct: HttpContext.RequestAborted);
+
+                foreach (var match in matches)
+                {
+                    if (!bestBySegment.TryGetValue(match.SegmentId, out var previous) || match.Score > previous.Score)
+                        bestBySegment[match.SegmentId] = match;
+                }
             }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException)
+        {
+            // Embedding provider down, out of quota, or misconfigured: answer cleanly instead of a 500.
+            _logger.LogError(ex, "Retrieval failed (embedding provider unavailable).");
+            return StatusCode(503, new { message = "Le service de recherche est temporairement indisponible. Réessayez dans quelques instants." });
         }
 
         var results = bestBySegment.Values
@@ -105,13 +122,17 @@ public class ChatbotController : ControllerBase
             .ToList();
 
         // This embedding model's cosine scores are compressed (a genuinely relevant chunk often only
-        // reaches ~0.35-0.4 — see SelectCandidateDocumentsAsync's comment on the same characteristic),
-        // so the 0.30 floor above barely filters anything: a short, content-free question like "1+1"
-        // can still "match" some segment on noise alone. For a question that doesn't even look
-        // document-specific, only trust that match if it clears a much higher bar than a real document
-        // question would need — otherwise treat it exactly like finding nothing at all.
+        // reaches ~0.35-0.4), so the 0.30 floor above barely filters anything: a short, content-free
+        // question like "1+1" can still "match" some segment on noise alone. For a question that
+        // doesn't even look document-specific, only trust that match if it clears a much higher bar
+        // than a real document question would need — otherwise treat it exactly like finding nothing.
+        // NOTE: these values were tuned for the previous model; retune them for Gemini (see log below).
         const float HighConfidenceScore = 0.55f;
         var bestScore = results.Count > 0 ? results[0].Score : 0f;
+
+        // TEMPORARY: used to tune minScore / HighConfidenceScore. Remove once tuned.
+        _logger.LogInformation("[RAG] \"{Question}\" -> best score {Score:F3}", req.Question, bestScore);
+
         if (results.Count == 0 || (!LooksDocumentSpecific(req.Question) && bestScore < HighConfidenceScore))
         {
             // Never replace an explicit request about an imported resource with an unsupported
@@ -191,7 +212,14 @@ public class ChatbotController : ControllerBase
             // Best-effort — see comment above.
         }
     }
-
+        private async Task<IActionResult> HandlePlatformIntent(AskRequest req, List<ChatTurn>? history)
+    {
+        var context = await _platform.BuildPlatformContextAsync(
+            req.Question, CurrentUserId(), IsAdmin(), HttpContext.RequestAborted);
+        var answer = await _chatbot.AskPlatformAsync(req.Question, context, history, HttpContext.RequestAborted);
+        await PersistTurnAsync(req.Question, answer, "plateforme", [], HttpContext.RequestAborted);
+        return Ok(new { answer, mode = "plateforme", sources = Array.Empty<object>() });
+    }
     // Résumé / compétences need the whole document, not a top-K semantic match — resolve which
     // document the user means, then run the dedicated Groq-backed service over all its segments.
     private async Task<IActionResult> HandleDocumentLevelIntent(

@@ -20,7 +20,9 @@ public class RetrievalService : IRetrievalService
         string query, int topK = 5, int? documentId = null, int? categorieId = null,
         float minScore = 0.35f, IReadOnlyCollection<int>? allowedDocumentIds = null, CancellationToken ct = default)
     {
-        var queryEmbedding = await _embedding.GetEmbeddingAsync(query, ct);
+        // isQuery: true -> Gemini uses RETRIEVAL_QUERY, which pairs with the RETRIEVAL_DOCUMENT
+        // vectors stored at indexing time.
+        var queryEmbedding = await _embedding.GetEmbeddingAsync(query, ct, isQuery: true);
 
         var segmentsQuery = _db.DocumentSegments.AsNoTracking()
             .Include(s => s.Document)
@@ -40,10 +42,14 @@ public class RetrievalService : IRetrievalService
 
         return segments
             .Where(s => s.Embedding is not null)
-            .Select(s => new RetrievedSegment(
-                s.Id, s.DocumentId, s.Document!.Titre, s.Ordre, s.NumeroPage, s.ContenuTexte,
-                CosineSimilarity(queryEmbedding, JsonSerializer.Deserialize<float[]>(s.Embedding!)!)
-            ))
+            .Select(s => (Segment: s, Vector: JsonSerializer.Deserialize<float[]>(s.Embedding!)!))
+            // Skip vectors produced by another model (different size) so a half-finished
+            // re-index can never crash a request with a dimension mismatch.
+            .Where(x => x.Vector.Length == queryEmbedding.Length)
+            .Select(x => new RetrievedSegment(
+                x.Segment.Id, x.Segment.DocumentId, x.Segment.Document!.Titre, x.Segment.Ordre,
+                x.Segment.NumeroPage, x.Segment.ContenuTexte,
+                CosineSimilarity(queryEmbedding, x.Vector)))
             // Below this score a chunk is essentially unrelated — feeding it to the model as
             // "context" invites answers grounded in noise instead of a clean "not in the docs".
             .Where(r => r.Score >= minScore)

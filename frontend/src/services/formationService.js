@@ -34,7 +34,10 @@ export async function generateFormation({ objectif, documentIds }) {
   const r = await api.post('/formations/generate', { objectif, documentIds });
   return r.data;
 }
-
+export async function findSimilarFormations({ objectif, titre }) {
+  const r = await api.post('/formations/similaires', { objectif, titre });
+  return r.data;
+}
 export async function updateFormation(id, data) {
   const r = await api.put(`/formations/${id}`, data);
   return r.data;

@@ -17,7 +17,7 @@ public class FormationModuleRegenerationService : IFormationModuleRegenerationSe
     // Moved from NVIDIA to Groq — see FormationGenerationService.Model for why (NVIDIA account-level
     // provisioning failure, not fixable by picking a different model name).
     private const string Model = "openai/gpt-oss-120b";
-    private const int MaxContentCharsPerDoc = 5000;
+    private const int MaxContentCharsPerDoc = 3000;
     private const int MaxTimeoutRetries = 1;
 
     private const string SystemPrompt =
@@ -25,7 +25,8 @@ public class FormationModuleRegenerationService : IFormationModuleRegenerationSe
         "programme complet d'une formation (pour le contexte uniquement) et le contenu des documents source, " +
         "et on te demande de réécrire ENTIÈREMENT un seul module de ce programme, désigné par son \"numero\". " +
         "Le nouveau module doit rester cohérent avec les modules voisins (ne pas répéter leur contenu, respecter " +
-        "la progression pédagogique), s'appuyer sur les documents source fournis, et respecter EXACTEMENT le " +
+                "la progression pédagogique), s'appuyer sur ton expertise du domaine (les documents de référence éventuels " +
+        "ne servent qu'à inspirer la structure et peuvent être absents), et respecter EXACTEMENT le " +
         "même schéma JSON qu'un module du programme. Ne change JAMAIS le \"numero\" — il doit rester identique à " +
         "celui demandé. Toute référence numérique (competencesPrerequises, reutilise_livrable_module) doit rester " +
         "strictement inférieure à ce \"numero\". L'objectif doit commencer par \"Être capable de\" ou \"Savoir\". " +
@@ -58,9 +59,10 @@ public class FormationModuleRegenerationService : IFormationModuleRegenerationSe
         var neighbours = modules.Where(m => m.Numero != numero)
             .Select(m => $"- Module {m.Numero} : \"{m.Titre}\" — objectif : {m.Objectif} — livrable : {m.Livrable}");
 
-        var sourcesText = string.Join("\n\n", sources.Select(s =>
-            $"[Document : \"{s.Titre}\"]\n{Truncate(s.Content, MaxContentCharsPerDoc)}"));
-
+        var sourcesText = sources.Count == 0
+            ? "(Aucun document de référence.)"
+            : string.Join("\n\n", sources.Select(s =>
+                $"[Document : \"{s.Titre}\"]\n{Truncate(s.Content, MaxContentCharsPerDoc)}"));
         var currentModuleJson = JsonSerializer.Serialize(target, JsonWriteOpts);
 
         var userPrompt =

@@ -32,7 +32,7 @@ public class FormationGenerationService : IFormationGenerationService
     // The earlier "~4-11+ minutes per generation" latency concern for gpt-oss-120b was specific to
     // NVIDIA's shared free-tier infra, not Groq's.
     private const string Model = "openai/gpt-oss-120b";
-    private const int MaxContentCharsPerDoc = 5000;
+    private const int MaxContentCharsPerDoc = 3000;
 
     private static readonly JsonSerializerOptions SnakeCaseOpts = new()
     {
@@ -52,13 +52,14 @@ public class FormationGenerationService : IFormationGenerationService
         "fondamentaux\", \"mettre en pratique\", \"s'initier à\", \"découvrir\", \"sensibiliser à\", tout " +
         "vocabulaire ludique/gaming, tout emoji.\n\n" +
 
-        "## ANCRAGE DOCUMENTAIRE (obligatoire)\n" +
-        "Avant de générer quoi que ce soit : identifie dans le contexte fourni les compétences, méthodes " +
-        "et formats déjà utilisés dans les documents de référence proches du sujet demandé. Réutilise le " +
-        "vocabulaire et le niveau de granularité des documents fournis en exemple. Si le contexte ne " +
-        "contient aucune information pertinente pour une section, indique-le dans \"lacunes_contexte\" " +
-        "plutôt que d'inventer un contenu non fondé. Ne cite jamais un document qui n'apparaît pas " +
-        "réellement dans le contexte fourni.\n\n" +
+        "## RÔLE DES DOCUMENTS (références facultatives)\n" +
+        "La formation est conçue d'abord à partir de la DEMANDE du responsable pédagogique et de ton expertise " +
+        "du domaine : son contenu ne dépend PAS des documents et ne doit jamais se limiter à ce qu'ils " +
+        "contiennent. Les documents éventuellement fournis ne sont que des RÉFÉRENCES pour t'aider à bâtir une " +
+        "structure adéquate (découpage en modules, progression, niveau de granularité, formats d'exercices, " +
+        "vocabulaire). S'il n'y en a aucun, ou s'ils sont peu pertinents, conçois la formation seul. Ne cite " +
+        "dans \"sources_utilisees\" et \"documents_sources\" que les documents réellement fournis dont tu t'es " +
+        "inspiré (listes vides sinon) ; laisse \"lacunes_contexte\" vide : l'absence de document n'est pas une lacune.\n\n" +
 
         "## EXIGENCES DE PROFONDEUR (obligatoire pour chaque module)\n" +
         "- \"contenu\" : au moins 4 points, chacun une PHRASE COMPLÈTE qui explique CE QUI est enseigné " +
@@ -163,13 +164,15 @@ public class FormationGenerationService : IFormationGenerationService
         string objectif, List<FormationSourceDocument> sources,
         Action<GenerationAttemptLog>? onAttempt = null, CancellationToken ct = default)
     {
-        var sourcesText = string.Join("\n\n", sources.Select(s =>
-        {
-            var content = s.Content.Length > MaxContentCharsPerDoc ? s.Content[..MaxContentCharsPerDoc] : s.Content;
-            return $"[Document : \"{s.Titre}\"]\n{content}";
-        }));
-        var initialUserPrompt = $"## DONNÉES D'ENTRÉE\n\nContexte documentaire (RAG) :\n{sourcesText}\n\n" +
-                                 $"Demande du responsable pédagogique :\n{objectif}";
+        var sourcesText = sources.Count == 0
+            ? "(Aucun document de référence : conçois la formation à partir de la demande et de ton expertise.)"
+            : string.Join("\n\n", sources.Select(s =>
+            {
+                var content = s.Content.Length > MaxContentCharsPerDoc ? s.Content[..MaxContentCharsPerDoc] : s.Content;
+                return $"[Document de référence : \"{s.Titre}\"]\n{content}";
+            }));
+        var initialUserPrompt = $"## DONNÉES D'ENTRÉE\n\nDemande du responsable pédagogique (source principale) :\n{objectif}\n\n" +
+                                 $"Documents de référence (facultatifs, pour inspirer la structure uniquement) :\n{sourcesText}";
 
         FormationDraft? draft = null;
         FormationQualityReport? report = null;
@@ -310,8 +313,18 @@ public class FormationGenerationService : IFormationGenerationService
                 return await CallLlmOnce(systemPrompt, userPrompt, ct);
             }
             catch (TaskCanceledException) when (attempt < MaxTimeoutRetries && !ct.IsCancellationRequested)
+            
             {
                 // The HttpClient.Timeout fired, not the caller's token — retry once.
+            }
+            catch (InvalidOperationException ex) when (attempt < MaxTimeoutRetries && ex.Message.Contains("(429)"))
+            {
+                var wait = 15.0;
+                var m = System.Text.RegularExpressions.Regex.Match(ex.Message, @"try again in ([0-9.]+)s");
+                if (m.Success && double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var hinted))
+                    wait = Math.Min(hinted + 1, 30);
+                await Task.Delay(TimeSpan.FromSeconds(wait), ct);
             }
         }
     }

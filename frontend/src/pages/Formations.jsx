@@ -4,9 +4,10 @@ import { useNavigate } from 'react-router-dom';
 import {
   GraduationCap, Sparkles, X, Clock, FileText, Check, Loader2, ChevronRight, ShieldCheck,
 } from 'lucide-react';
-import { getAllFormations, generateFormation } from '../services/formationService';
+import { getAllFormations, generateFormation, findSimilarFormations } from '../services/formationService';
 import { getAllDocuments } from '../services/documentService';
 import { useLanguage } from '../context/LanguageContext';
+
 
 function parsePublicCible(objectifsJson) {
   if (!objectifsJson) return null;
@@ -68,7 +69,7 @@ export default function Formations() {
   const [selectedDocIds, setSelectedDocIds] = useState([]);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState('');
-
+  const [similar, setSimilar] = useState([]);
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -91,6 +92,7 @@ export default function Formations() {
     setWizardOpen(true);
     setObjectif('');
     setSelectedDocIds([]);
+    setSimilar([]);
     setError('');
     try {
       const result = await getAllDocuments({ pageSize: 100 });
@@ -104,12 +106,22 @@ export default function Formations() {
     setSelectedDocIds(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]);
   }
 
-  async function handleGenerate(e) {
-    e.preventDefault();
+  async function handleGenerate(e, force = false) {
+    e?.preventDefault?.();
     if (!objectif.trim() || generating) return;
     setGenerating(true);
     setError('');
     try {
+      if (!force) {
+        let found = [];
+        try { found = await findSimilarFormations({ objectif: objectif.trim() }); } catch { found = []; }
+        if (found.length > 0) {
+          setSimilar(found);
+          setGenerating(false);
+          return;
+        }
+      }
+      setSimilar([]);
       const formation = await generateFormation({
         objectif: objectif.trim(),
         documentIds: selectedDocIds.length ? selectedDocIds : undefined,
@@ -258,7 +270,7 @@ export default function Formations() {
                   <textarea
                     autoFocus
                     value={objectif}
-                    onChange={e => setObjectif(e.target.value)}
+                    onChange={e => { setObjectif(e.target.value); setSimilar([]); }}
                     rows={3}
                     placeholder={lang === 'fr'
                       ? 'ex: Former les nouveaux développeurs aux bonnes pratiques Java en 2 jours'
@@ -267,8 +279,8 @@ export default function Formations() {
                   />
                   <p className="text-[11px] text-[var(--color-ink-muted)]">
                     {lang === 'fr'
-                      ? "L'IA analyse vos documents indexés pour construire un plan concret : modules, activités, durée, évaluation."
-                      : 'The AI analyzes your indexed documents to build a concrete plan: modules, activities, duration, evaluation.'}
+                      ? "L'IA conçoit un plan concret (modules, activités, durée, évaluation) à partir de votre objectif. Les documents ne sont que des références facultatives pour l'aider à structurer la formation."
+                      : 'The AI designs a concrete plan (modules, activities, duration, evaluation) from your objective. Documents are only optional references to help structure the training.'}
                   </p>
                 </div>
 
@@ -276,8 +288,8 @@ export default function Formations() {
                   <div className="flex flex-col gap-1.5">
                     <label className="text-[12.5px] font-semibold text-[var(--color-ink)]">
                       {lang === 'fr'
-                        ? `Documents sources (optionnel — ${selectedDocIds.length || 'sélection automatique'})`
-                        : `Source documents (optional — ${selectedDocIds.length || 'auto-selected'})`}
+                        ? `Documents de référence (optionnel — ${selectedDocIds.length || 'sélection automatique'})`
+                        : `Reference documents (optional — ${selectedDocIds.length || 'auto-selected'})`}
                     </label>
                     <div className="max-h-40 overflow-y-auto flex flex-col gap-1 rounded-xl border border-[var(--color-border)] p-2">
                       {docs.map(d => (
@@ -292,6 +304,35 @@ export default function Formations() {
                         </label>
                       ))}
                     </div>
+                  </div>
+                )}
+                                {similar.length > 0 && (
+                  <div className="flex flex-col gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3">
+                    <p className="text-[12.5px] font-semibold text-amber-700 dark:text-amber-400">
+                      {lang === 'fr'
+                        ? 'Une formation proche existe déjà dans votre historique :'
+                        : 'A similar training already exists in your history:'}
+                    </p>
+                    {similar.map(s => (
+                      <div key={s.id} className="text-[12px] text-[var(--color-ink)] flex flex-col gap-0.5">
+                        <span className="font-semibold">{s.titre}</span>
+                        <span className="text-[var(--color-ink-muted)]">
+                          {s.statut === 'VALIDEE' ? (lang === 'fr' ? 'Validée' : 'Validated') : (lang === 'fr' ? 'Brouillon' : 'Draft')}
+                          {s.dureeEstimee ? ` · ${s.dureeEstimee} h` : ''}
+                          {' · '}{new Date(s.dateCreation).toLocaleDateString()}
+                          {s.createur ? ` · ${s.createur}` : ''}
+                          {` · ${Math.round(s.similarite * 100)}%`}
+                        </span>
+                        <button type="button" onClick={() => navigate(`/formations/${s.id}`)}
+                          className="self-start text-[12px] font-semibold text-[var(--color-primary)] hover:underline">
+                          {lang === 'fr' ? 'Voir cette formation' : 'View this training'}
+                        </button>
+                      </div>
+                    ))}
+                    <button type="button" onClick={() => handleGenerate(null, true)}
+                      className="self-start mt-1 px-3 py-1.5 rounded-lg border border-amber-500/50 text-[12px] font-semibold text-amber-700 dark:text-amber-400 hover:bg-amber-500/10">
+                      {lang === 'fr' ? 'Générer quand même' : 'Generate anyway'}
+                    </button>
                   </div>
                 )}
 

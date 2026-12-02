@@ -28,6 +28,7 @@ public class FormationController : ControllerBase
     private readonly IFormationCorrectionService _correction;
     private readonly IFormationModuleRegenerationService _moduleRegeneration;
     private readonly IWebHostEnvironment _env;
+    private readonly IPlatformInsightService _platform;
     private readonly ILogger<FormationController> _logger;
 
     public FormationController(
@@ -35,12 +36,11 @@ public class FormationController : ControllerBase
         IFormationGenerationService generation, IFormationExportService export, IFormationPptxExportService pptxExport,
         IFormationQualityService quality, IFormationTraceabilityService traceability,
         IFormationCorrectionService correction, IFormationModuleRegenerationService moduleRegeneration,
-        IWebHostEnvironment env, ILogger<FormationController> logger)
+        IPlatformInsightService platform, IWebHostEnvironment env, ILogger<FormationController> logger)
     {
         _db = db; _audit = audit; _retrieval = retrieval; _generation = generation;
         _export = export; _pptxExport = pptxExport; _quality = quality; _traceability = traceability; _correction = correction;
-        _moduleRegeneration = moduleRegeneration; _env = env; _logger = logger;
-    }
+_moduleRegeneration = moduleRegeneration; _platform = platform; _env = env;    }
 
     private int CurrentUserId() => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
     private bool IsAdmin() => User.IsInRole("ADMINISTRATEUR");
@@ -111,6 +111,7 @@ public class FormationController : ControllerBase
 
     // Semantic-search-driven document selection — reuses the same embeddings the chatbot uses,
     // so the generated plan is grounded in documents actually relevant to the stated objective.
+    private const float ReferenceMinScore = 0.35f;
     private async Task<List<(Document Doc, float Score)>> SelectCandidateDocumentsAsync(
         string objectif, List<int>? explicitIds, CancellationToken ct)
     {
@@ -149,9 +150,10 @@ public class FormationController : ControllerBase
         // fixed number — this is what actually differentiates "relevant" from "everything".
         var topScore = grouped[0].Score;
         var topDocIds = grouped
-            .Where(x => x.Score >= topScore - 0.08f)
-            .Take(5)
+            .Where(x => x.Score >= ReferenceMinScore && x.Score >= topScore - 0.08f)
+            .Take(3)
             .ToList();
+        if (topDocIds.Count == 0) return [];
 
         var chosenDocs = await _db.Documents
             .Where(d => topDocIds.Select(t => t.DocumentId).Contains(d.Id))
@@ -174,6 +176,20 @@ public class FormationController : ControllerBase
 
         return string.Join("\n\n", segments.Select(s => s.ContenuTexte));
     }
+        public class SimilarFormationsRequest
+    {
+        public string Objectif { get; set; } = "";
+        public string? Titre { get; set; }
+    }
+
+    [HttpPost("similaires")]
+    public async Task<IActionResult> Similaires(SimilarFormationsRequest req, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(req.Objectif)) return Ok(Array.Empty<object>());
+        var similar = await _platform.FindSimilarFormationsAsync(
+            (req.Titre ?? "") + " " + req.Objectif, CurrentUserId(), IsAdmin(), ct: ct);
+        return Ok(similar);
+    }
 
     [HttpPost("generate")]
     public async Task<ActionResult<FormationDto>> Generate(GenerateFormationRequest req, CancellationToken ct)
@@ -191,11 +207,7 @@ public class FormationController : ControllerBase
         }
 
         var candidates = await SelectCandidateDocumentsAsync(req.Objectif, req.DocumentIds, ct);
-        if (candidates.Count == 0)
-            return BadRequest(new
-            {
-                message = "Aucun document pertinent trouvé pour cet objectif. Importez des documents ou reformulez l'objectif."
-            });
+
 
         var sources = new List<FormationSourceDocument>();
         foreach (var (doc, _) in candidates)
