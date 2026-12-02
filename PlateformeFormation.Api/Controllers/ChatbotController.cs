@@ -71,7 +71,7 @@ public class ChatbotController : ControllerBase
             .ToList();
 
         var intent = ChatIntentDetector.Detect(req.Question);
-        
+
         if (intent == ChatIntent.Plateforme)
             return await HandlePlatformIntent(req, history);
         if (intent != ChatIntent.Question)
@@ -135,28 +135,22 @@ public class ChatbotController : ControllerBase
 
         if (results.Count == 0 || (!LooksDocumentSpecific(req.Question) && bestScore < HighConfidenceScore))
         {
-            // Never replace an explicit request about an imported resource with an unsupported
-            // general answer. General mode is reserved for genuinely independent questions.
-            if (LooksDocumentSpecific(req.Question))
-            {
-                const string noMatchAnswer = "Je n'ai trouvé aucun passage pertinent dans les documents indexés pour répondre à cette question.";
-                await PersistTurnAsync(req.Question, noMatchAnswer, "documents", [], HttpContext.RequestAborted);
-                return Ok(new
-                {
-                    answer = noMatchAnswer,
-                    mode = "documents",
-                    sources = Array.Empty<object>()
-                });
-            }
+            // The assistant is strictly limited to the platform context (documents, categories, formations).
+            // No general-knowledge mode: anything else gets a polite, scoped refusal.
+            const string outOfScopeAnswer =
+                "Je suis l'assistant de la plateforme et je ne réponds qu'aux questions qui la concernent. " +
+                "Je n'ai rien trouvé dans vos documents ni dans vos formations pour cette question. " +
+                "Vous pouvez par exemple me demander :\n" +
+                "- le contenu ou le résumé d'un document importé ;\n" +
+                "- les compétences abordées dans un document ;\n" +
+                "- les formations déjà créées, leur statut ou leur durée ;\n" +
+                "- s'il existe déjà une formation sur un sujet.";
 
-            var generalAnswer = await _chatbot.AskGeneralAsync(
-                req.Question, history, HttpContext.RequestAborted);
-
-            await PersistTurnAsync(req.Question, generalAnswer, "general", [], HttpContext.RequestAborted);
+            await PersistTurnAsync(req.Question, outOfScopeAnswer, "documents", [], HttpContext.RequestAborted);
             return Ok(new
             {
-                answer = generalAnswer,
-                mode = "general",
+                answer = outOfScopeAnswer,
+                mode = "documents",
                 sources = Array.Empty<object>()
             });
         }
@@ -212,7 +206,8 @@ public class ChatbotController : ControllerBase
             // Best-effort — see comment above.
         }
     }
-        private async Task<IActionResult> HandlePlatformIntent(AskRequest req, List<ChatTurn>? history)
+
+    private async Task<IActionResult> HandlePlatformIntent(AskRequest req, List<ChatTurn>? history)
     {
         var context = await _platform.BuildPlatformContextAsync(
             req.Question, CurrentUserId(), IsAdmin(), HttpContext.RequestAborted);
@@ -220,6 +215,7 @@ public class ChatbotController : ControllerBase
         await PersistTurnAsync(req.Question, answer, "plateforme", [], HttpContext.RequestAborted);
         return Ok(new { answer, mode = "plateforme", sources = Array.Empty<object>() });
     }
+
     // Résumé / compétences need the whole document, not a top-K semantic match — resolve which
     // document the user means, then run the dedicated Groq-backed service over all its segments.
     private async Task<IActionResult> HandleDocumentLevelIntent(

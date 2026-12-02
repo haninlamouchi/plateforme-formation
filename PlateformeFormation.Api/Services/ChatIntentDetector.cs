@@ -1,3 +1,5 @@
+using System.Text.RegularExpressions;
+
 namespace PlateformeFormation.Api.Services;
 
 public enum ChatIntent
@@ -16,15 +18,18 @@ public static class ChatIntentDetector
     private static readonly string[] ResumeKeywords =
         ["résum", "resum", "synthèse", "synthese", "summar", "de quoi parle", "en bref"];
 
-    private static readonly string[] PlatformKeywords =
-    [
-        "mes formations", "mes documents", "historique", "deja cree", "deja genere", "formation similaire",
-        "formations similaires", "existe-t-il une formation", "existe t il une formation", "y a-t-il une formation",
-        "existe deja une formation", "combien de formation", "combien de document", "quelles formations",
-        "quels documents", "quelle formation", "quel document", "derniere formation", "formations validees",
-        "brouillon", "categories", "statistiques", "sur la plateforme", "dans la plateforme",
-        "liste des formations", "liste des documents"
-    ];
+    // Wording that clearly targets the CONTENT of an imported document: such questions stay in document mode.
+    private static readonly string[] DocumentMarkers =
+        ["selon le", "selon ce", "dans le document", "dans ce document", "dans le pdf", "dans ce pdf",
+         "dans le fichier", "dans ce fichier", "extrait", "page "];
+
+    // Any question that talks about formations, the platform, categories or the user's own documents is a
+    // business question about the platform: it is answered from the database (history of formations,
+    // documents, categories), never in "general knowledge" mode.
+    private static readonly Regex PlatformPattern = new(
+        @"\b(formations?|plateforme|categories?|historique|brouillons?|mes documents|mes fichiers)\b" +
+        @"|\b(combien|liste|lister|quels?|quelles?)\b.*\bdocuments?\b",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static string Fold(string s) =>
         s.ToLowerInvariant().Replace('é', 'e').Replace('è', 'e').Replace('ê', 'e').Replace('à', 'a').Replace('â', 'a')
@@ -33,16 +38,17 @@ public static class ChatIntentDetector
     public static ChatIntent Detect(string question)
     {
         var q = question.ToLowerInvariant();
+        var folded = Fold(question);
+
+        var talksAboutDocumentContent = DocumentMarkers.Any(folded.Contains);
+        if (!talksAboutDocumentContent && PlatformPattern.IsMatch(folded))
+            return ChatIntent.Plateforme;
 
         if (CompetenceKeywords.Any(q.Contains))
             return ChatIntent.Competences;
 
         if (ResumeKeywords.Any(q.Contains))
             return ChatIntent.Resume;
-
-        var folded = Fold(question);
-        if (PlatformKeywords.Any(folded.Contains))
-            return ChatIntent.Plateforme;
 
         return ChatIntent.Question;
     }

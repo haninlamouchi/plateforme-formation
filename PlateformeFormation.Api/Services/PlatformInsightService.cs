@@ -46,9 +46,8 @@ public class PlatformInsightService(ApplicationDbContext db) : IPlatformInsightS
         if (excludeId.HasValue) query = query.Where(f => f.Id != excludeId.Value);
 
         var formations = await query.ToListAsync(ct);
-
         return formations
-            .Select(f => (f, score: Cosine(target, Tokenize(f.Titre + " " + ReadableText(f.Objectifs)))))
+            .Select(f => (f, score: Similarity(target, Tokenize(f.Titre + " " + ReadableText(f.Objectifs)))))
             .Where(x => x.score >= SimilarityThreshold)
             .OrderByDescending(x => x.score)
             .Take(max)
@@ -130,6 +129,15 @@ public class PlatformInsightService(ApplicationDbContext db) : IPlatformInsightS
     {
         if (a.Count == 0 || b.Count == 0) return 0;
         return a.Intersect(b).Count() / Math.Sqrt((double)a.Count * b.Count);
+    }
+        // The requested objective is short and an existing formation is long: plain cosine under-scores a real
+    // match. Also count how much of the requested objective is already covered by the formation.
+    private static double Similarity(HashSet<string> target, HashSet<string> formation)
+    {
+        var cosine = Cosine(target, formation);
+        var common = target.Intersect(formation).Count();
+        var coverage = target.Count == 0 ? 0 : (double)common / target.Count;
+        return Math.Max(cosine, common >= 2 && coverage >= 0.5 ? coverage : 0);
     }
 
     private static string RemoveAccents(string s)
